@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Check out a GitLab merge request locally and open it in Sublime Merge and Sublime Text.
+#
+# Usage: mr-review [-f|--flat] [-w|--worktree] <merge-request-url>
+#
+#   -f, --flat      Detach HEAD at the merge base and leave the MR's changes uncommitted,
+#                   so the whole MR shows as one diff (Sublime Text gutter markers,
+#                   Sublime Merge's working-directory view).
+#   -w, --worktree  Review in a separate git worktree under ~/.mr-review instead of
+#                   switching branches in the main checkout.
+#
+# The repo is found by matching git remotes under $MR_REVIEW_ROOT (default: ~/Documents).
+# The MR head is fetched via GitLab's refs/merge-requests/<iid>/head, so fork MRs work too.
+# Requires: git, glab (authenticated), jq, smerge, subl.
+
+set -euo pipefail
+
+die() {
+	printf 'mr-review: %s\n' "$*" >&2
+	exit 1
+}
+
+flat=0
+worktree=0
+url=""
+while [[ $# -gt 0 ]]; do
+	case $1 in
+	-f | --flat) flat=1 ;;
+	-w | --worktree) worktree=1 ;;
+	-h | --help)
+		sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+		exit 0
+		;;
+	-*) die "unknown option: $1" ;;
+	*) url=$1 ;;
+	esac
+	shift
+done
+[[ -n $url ]] || die "usage: mr-review [-f] [-w] <merge-request-url>"
+
+re='^https?://([^/]+)/(.+)/-/merge_requests/([0-9]+)'
+[[ $url =~ $re ]] || die "not a GitLab MR URL: $url"
+host=${BASH_REMATCH[1]}
+project=${BASH_REMATCH[2]}
+iid=${BASH_REMATCH[3]}
+
+# Sets $repo and $remote to the first local clone with a remote pointing at $project.
+find_repo() {
+	local root=${MR_REVIEW_ROOT:-$HOME/Documents} gitdir candidate name remote_url path
+	while IFS= read -r gitdir; do
+		candidate=${gitdir%/.git}
+		while read -r name remote_url _; do
+			# Normalises git@host:group/proj.git, ssh://git@host/group/proj.git and
+			# https://host/group/proj.git down to group/proj.
+			path=${remote_url#*://}
+			path=${path#*@}
+			path=${path#*[:/]}
+			path=${path%.git}
+			if [[ $path == "$project" ]]; then
+				repo=$candidate
+				remote=$name
+				return 0
+			fi
+		done < <(git -C "$candidate" remote -v 2>/dev/null | awk '$3 == "(fetch)"')
+	done < <(find "$root" -maxdepth 4 -name node_modules -prune -o -type d -name .git -print -prune 2>/dev/null)
+	return 1
+}
+
+find_repo || die "no clone of $project found under ${MR_REVIEW_ROOT:-$HOME/Documents}"
+
+encoded_project=$(jq -rn --arg p "$project" '$p | @uri')
+meta=$(glab api --hostname "$host" "projects/$encoded_project/merge_requests/$iid") ||
+	die "could not load !$iid from $host (is glab authenticated?)"
+IFS=$'\t' read -r title author source_branch target_branch state < <(
+	jq -r '[.title, .author.username, .source_branch, .target_branch, .state] | @tsv' <<<"$meta"
+)
+
+# A private namespace keeps `git fetch --prune` from deleting the fetched MR head.
+mr_ref="refs/mr-review/$remote/$iid"
+target_ref="refs/remotes/$remote/$target_branch"
+branch="mr/$iid"
+
+echo "Fetching !$iid into $repo ..."
+git -C "$repo" fetch -q "$remote" \
+	"+refs/merge-requests/$iid/head:$mr_ref" \
+	"+refs/heads/$target_branch:$target_ref"
+base=$(git -C "$repo" merge-base "$target_ref" "$mr_ref")
+
+if ((worktree)); then
+	dir="$HOME/.mr-review/$(basename "$repo")-$iid"
+	if [[ -d $dir ]]; then
+		git -C "$dir" reset -q --hard
+		git -C "$dir" checkout -q -B "$branch" "$mr_ref"
+	else
+		mkdir -p "$(dirname "$dir")"
+		git -C "$repo" worktree add -q -B "$branch" "$dir" "$mr_ref"
+	fi
+else
+	dir=$repo
+	if ! git -C "$dir" diff --quiet || ! git -C "$dir" diff --cached --quiet; then
+		die "$dir has uncommitted changes; commit or stash them, or use --worktree"
+	fi
+	git -C "$dir" checkout -q -B "$branch" "$mr_ref"
+fi
+
+if ((flat)); then
+	# -N keeps files added by the MR visible as new files instead of untracked ones.
+	git -C "$dir" checkout -q --detach
+	git -C "$dir" reset -q -N "$base"
+fi
+
+files=()
+while IFS= read -r f; do
+	files+=("$dir/$f")
+done < <(git -C "$dir" diff --name-only --diff-filter=d "$base" "$mr_ref")
+
+printf '\n!%s  %s\n' "$iid" "$title"
+printf '  @%s  %s -> %s  [%s]\n' "$author" "$source_branch" "$target_branch" "$state"
+printf '  %s  (%d files changed)\n\n' "$dir" "${#files[@]}"
+git -C "$dir" log --oneline --no-decorate "$base..$mr_ref"
+
+if ((flat)); then
+	printf '\nFlat mode: HEAD is detached at the merge base. When done:\n'
+	printf '  git -C %q reset --hard && git -C %q checkout %s\n' "$dir" "$dir" "$target_branch"
+fi
+
+smerge "$dir"
+if ((${#files[@]} <= 25)); then
+	subl "$dir" ${files[@]+"${files[@]}"}
+else
+	subl "$dir"
+fi
