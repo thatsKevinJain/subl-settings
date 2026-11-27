@@ -13,7 +13,6 @@
     "font_face": "Jetbrains Mono",
     "font_options": ["no_calt"],
     "font_size": 12,
-    "git_binary": "/Users/kevinvikas/.git-ai/bin/git-ai",
     "highlight_line": true,
     "index_files": false,
     "line_padding_bottom": 2,
