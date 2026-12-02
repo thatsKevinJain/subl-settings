@@ -1,0 +1,83 @@
+#!/bin/bash
+# send-plan: render a Markdown plan to PDF and upload it to the reMarkable 2.
+#
+# Usage:
+#   send-plan PLAN.md [--name "Trip Plan"] [--folder "Plans/sub"]
+#   send-plan PLAN.pdf [--name "..."] [--folder "Plans/sub"]   # PDF passthrough
+#
+# SAFETY: destination is pinned to /Plans (or a subfolder). The script
+# refuses to write anywhere else on the tablet.
+#
+# Requires: rmapi (paired via ./pair), pandoc (brew install pandoc).
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+FILE="${1:?usage: send-plan PLAN.md|PLAN.pdf [--name NAME] [--folder FOLDER]}"
+shift
+NAME=""
+FOLDER=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --name)   NAME="$2";   shift 2 ;;
+    --folder) FOLDER="$2"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+# --- Guard: the tablet side is restricted to /Plans -----------------------
+FOLDER="${FOLDER:-Plans}"          # default destination is /Plans
+FOLDER="${FOLDER#/}"; FOLDER="${FOLDER%/}"
+if [[ -z "$FOLDER" ]]; then FOLDER="Plans"; fi
+if [[ "$FOLDER" != "Plans" && "$FOLDER" != Plans/* ]]; then
+  echo "refusing: destination must be inside /Plans (got '$FOLDER')" >&2
+  exit 1
+fi
+IFS='/' read -r -a parts <<< "$FOLDER"
+for p in "${parts[@]}"; do
+  if [[ -z "$p" || "$p" == "." || "$p" == ".." ]]; then
+    echo "refusing: invalid destination path '$FOLDER'" >&2
+    exit 1
+  fi
+done
+# ------------------------------------------------------------------------
+
+[[ -f "$FILE" ]] || { echo "not a file: $FILE" >&2; exit 1; }
+
+RMAPI="${RMAPI_BIN:-$HOME/.local/bin/rmapi}"
+[[ -x "$RMAPI" ]] || RMAPI="$(command -v rmapi)" || {
+  echo "rmapi not found. Install it (see README.md) and run ./pair first." >&2
+  exit 1; }
+
+# rmapi names the document after the uploaded file, so render to a temp
+# PDF with the intended display name.
+NAME="${NAME:-$(basename "${FILE%.*}")}"
+PDF="$(mktemp -d)/${NAME//\//_}.pdf"
+
+case "$(printf '%s' "$FILE" | tr '[:upper:]' '[:lower:]')" in
+  *.pdf)
+    cp "$FILE" "$PDF"
+    ;;
+  *.md|*.markdown)
+    command -v pandoc >/dev/null || {
+      echo "pandoc not found. Install it first: brew install pandoc" >&2
+      exit 1
+    }
+    pandoc "$FILE" -o "$PDF" \
+      -V geometry:margin=2cm -V fontsize=12pt -V colorlinks \
+      -V header-includes='\usepackage{enumitem}\setlist{topsep=2pt,itemsep=1pt}' \
+      --pdf-engine=pdflatex
+    echo "Rendered '$PDF'"
+    ;;
+  *)
+    echo "unsupported file type (use .md or .pdf): $FILE" >&2
+    exit 1
+    ;;
+esac
+
+# Ignore 'already exists' errors; real network failures still surface below.
+"$RMAPI" mkdir "/$FOLDER" >/dev/null 2>&1 || true
+
+"$RMAPI" put "$PDF" "/$FOLDER"
+echo "Sent '${NAME}' to the tablet (folder '$FOLDER')."

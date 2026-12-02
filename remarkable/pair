@@ -1,0 +1,32 @@
+#!/bin/bash
+# pair: one-time pairing of rmapi with your reMarkable account.
+#
+# Usage: ./pair   (then follow the prompt)
+#
+# Get the 8-character code at:
+#   https://my.remarkable.com/device/desktop/connect
+# (log in with the same reMarkable account as the tablet)
+set -euo pipefail
+
+RMAPI="${RMAPI_BIN:-$HOME/.local/bin/rmapi}"
+[[ -x "$RMAPI" ]] || RMAPI="$(command -v rmapi)" || {
+  echo "rmapi not found. Install it: see README.md" >&2; exit 1; }
+
+CFG="${RMAPI_CONFIG:-$HOME/Library/Application Support/rmapi/rmapi.conf}"
+if [ -f "$CFG" ] && grep -Eq '^usertoken:[[:space:]]+[^[:space:]"]' "$CFG"; then
+  echo "Already paired ($CFG). To re-pair: rmapi reset && ./pair"
+  exit 0
+fi
+
+echo "Get your 8-character code at:"
+echo "  https://my.remarkable.com/device/desktop/connect"
+printf "Code: "
+read -r code
+code="$(printf '%s' "$code" | tr -d '[:space:]')"
+if [ "${#code}" -ne 8 ]; then
+  echo "Code must be exactly 8 characters." >&2
+  exit 1
+fi
+
+printf '%s\n' "$code" | "$RMAPI" ls / >/dev/null
+echo "Paired. Tokens saved to $CFG (one-time step per machine)."
